@@ -51,7 +51,7 @@ export function SettingsDialog() {
               id="settings-api-base"
               value={apiBase}
               onChange={(e) => setApiBase(e.target.value)}
-              placeholder="http://localhost:8000"
+              placeholder="http://localhost:8000/api/v1"
               className="font-mono-code text-[11px]"
             />
           </div>

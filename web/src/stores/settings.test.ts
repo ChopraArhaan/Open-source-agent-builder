@@ -6,7 +6,7 @@ describe("useSettingsStore", () => {
     window.localStorage.clear();
     useSettingsStore.setState({
       theme: "dark",
-      apiBase: "http://localhost:8000",
+      apiBase: "http://localhost:8000/api/v1",
       serverApiKey: "",
       rememberLlmKey: false,
       llmApiKey: "",

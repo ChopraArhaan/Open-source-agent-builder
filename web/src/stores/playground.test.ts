@@ -57,7 +57,7 @@ describe("usePlaygroundStore", () => {
   it("hydrates turns from SessionResponse and clears conversation", () => {
     const session: SessionResponse = {
       session_id: "sess-42",
-      agent_name: "demo-agent",
+      agent: "demo-agent",
       created_at: "2026-11-28T00:00:00Z",
       updated_at: "2026-11-28T00:01:00Z",
       metadata: {},

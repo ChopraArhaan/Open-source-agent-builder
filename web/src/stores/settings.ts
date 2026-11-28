@@ -26,7 +26,7 @@ function getInitialApiBase(): string {
   const envDefault =
     typeof rawEnv === "string" && rawEnv.trim().length > 0
       ? rawEnv.trim()
-      : "http://localhost:8000";
+      : "http://localhost:8000/api/v1";
 
   if (typeof window === "undefined") {
     return envDefault;

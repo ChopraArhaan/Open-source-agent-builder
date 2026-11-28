@@ -115,7 +115,7 @@ describe("streamAgentRun", () => {
     await streamAgentRun({
       baseUrl: "http://localhost:8011/",
       agentName: "assistant",
-      body: { message: "hi", include_trace: true },
+      body: { prompt: "hi", include_trace: true },
       serverApiKey: "srv-secret",
       llmApiKey: "llm-secret",
       signal: ac.signal,
@@ -157,7 +157,7 @@ describe("streamAgentRun", () => {
       streamAgentRun({
         baseUrl: "http://localhost:8011",
         agentName: "assistant",
-        body: { message: "hi" },
+        body: { prompt: "hi" },
         signal: ac.signal,
         onEvent: () => {},
       }),
@@ -170,7 +170,7 @@ describe("streamAgentRun", () => {
       streamAgentRun({
         baseUrl: "http://localhost:8011",
         agentName: "assistant",
-        body: { message: "hi" },
+        body: { prompt: "hi" },
         signal: ac.signal,
         onEvent: () => {},
       }),

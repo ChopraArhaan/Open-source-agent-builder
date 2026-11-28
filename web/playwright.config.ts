@@ -17,8 +17,8 @@ export default defineConfig({
   ],
   webServer: [
     {
-      command: "python ../scripts/smoke_server.py --port 8000",
-      url: "http://127.0.0.1:8000/health",
+      command: "python ../scripts/smoke_server.py --port 8012",
+      url: "http://127.0.0.1:8012/health",
       reuseExistingServer: !process.env.CI,
       timeout: 30_000,
     },
