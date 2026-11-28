@@ -41,6 +41,8 @@ from src.agent_builder.config.loader import (
     scan_agents_dir,
 )
 from src.agent_builder.config.schema import AgentConfig
+from src.agent_builder.engine.react import ReActEngine
+from src.agent_builder.llm import create_llm_provider
 from src.agent_builder.llm.base import BaseLLMProvider
 from src.agent_builder.memory import (
     SessionLimitError,
@@ -272,6 +274,101 @@ def _apply_overrides(
     return base_config.model_copy(update=config_updates)
 
 
+def _sanitize_secret(text: str, secret: str | None) -> str:
+    """Ensure a per-request secret never appears in any error or response string."""
+    if secret and secret in text:
+        return text.replace(secret, "[REDACTED]")
+    return text
+
+
+def _is_provider_auth_error(text: str | None) -> bool:
+    if not text:
+        return False
+    lower = text.lower()
+    return any(
+        marker in lower
+        for marker in (
+            "[401]",
+            "[403]",
+            "status_code=401",
+            "status_code=403",
+            "authenticationerror",
+            "permissiondeniederror",
+            "invalid api key",
+            "invalid_api_key",
+            "incorrect api key",
+            "unauthenticated",
+            "unauthorized",
+        )
+    )
+
+
+def _validate_byok_transport(
+    raw_request: Request,
+    llm_api_key: str | None,
+    require_https: bool,
+) -> None:
+    if not llm_api_key or not require_https:
+        return
+    scheme = raw_request.url.scheme.lower()
+    host = (raw_request.url.hostname or "").lower()
+    if scheme != "https" and host not in {"localhost", "127.0.0.1", "::1"}:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                "X-LLM-API-Key requires HTTPS when AGENT_BUILDER_REQUIRE_HTTPS_FOR_BYOK is enabled"
+            ),
+        )
+
+
+def _build_request_engine(
+    config: AgentConfig,
+    *,
+    llm_override: BaseLLMProvider | None,
+    registry: ToolRegistry,
+    overrides: RunOverrides | None,
+    llm_api_key: str | None,
+) -> ReActEngine:
+    """Build a request-scoped ReActEngine, using BYO key if provided."""
+    effective_llm: BaseLLMProvider | None = None
+    if llm_api_key is not None:
+        llm_kwargs: dict[str, object] = {"temperature": config.llm.temperature, "api_key": llm_api_key}
+        if config.llm.max_tokens is not None:
+            llm_kwargs["max_tokens"] = config.llm.max_tokens
+        try:
+            effective_llm = create_llm_provider(
+                provider=config.llm.provider,
+                model=config.llm.model,
+                **llm_kwargs,
+            )
+        except ValueError as exc:
+            msg = _sanitize_secret(str(exc), llm_api_key)
+            code = (
+                status.HTTP_401_UNAUTHORIZED
+                if "api key" in msg.lower()
+                else status.HTTP_422_UNPROCESSABLE_CONTENT
+            )
+            raise HTTPException(status_code=code, detail=msg) from exc
+    elif (
+        llm_override is not None
+        and (overrides is None or (overrides.provider is None and overrides.model is None))
+    ):
+        effective_llm = llm_override
+    else:
+        try:
+            return build_engine_from_config(config, llm=None, registry=registry)
+        except ValueError as exc:
+            msg = str(exc)
+            code = (
+                status.HTTP_401_UNAUTHORIZED
+                if "api key" in msg.lower()
+                else status.HTTP_422_UNPROCESSABLE_CONTENT
+            )
+            raise HTTPException(status_code=code, detail=msg) from exc
+
+    return build_engine_from_config(config, llm=effective_llm, registry=registry)
+
+
 def _parse_optional_ttl_days(name: str = "AGENT_BUILDER_SESSION_TTL_DAYS") -> float | None:
     raw = os.getenv(name)
     if raw is None or not raw.strip():
@@ -429,6 +526,9 @@ def create_app(
     )
     max_system_prompt_chars = _parse_int_env_with_default(
         "AGENT_BUILDER_MAX_SYSTEM_PROMPT_CHARS", DEFAULT_MAX_SYSTEM_PROMPT_CHARS
+    )
+    require_https_for_byok = _parse_bool_env(
+        "AGENT_BUILDER_REQUIRE_HTTPS_FOR_BYOK", default=False
     )
 
     lock_manager = _SessionLockManager()
@@ -614,6 +714,13 @@ def create_app(
         request: RunRequest,
         raw_request: Request,
         store: Annotated[SessionStore | None, Depends(get_optional_session_store)],
+        x_llm_api_key: Annotated[
+            str | None,
+            Header(
+                alias="X-LLM-API-Key",
+                description="Optional per-request LLM provider API key (never logged or persisted).",
+            ),
+        ] = None,
     ) -> RunResponse:
         """Run an agent synchronously and collect the full event trace."""
         if name not in app.state.configs:
@@ -621,6 +728,8 @@ def create_app(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=f"Agent '{name}' not found",
             )
+
+        _validate_byok_transport(raw_request, x_llm_api_key, require_https_for_byok)
 
         config = _apply_overrides(
             app.state.configs[name],
@@ -632,20 +741,12 @@ def create_app(
             max_tokens_cap=max_tokens_cap,
             max_system_prompt_chars=max_system_prompt_chars,
         )
-        effective_llm = (
-            app.state.llm_override
-            if (
-                app.state.llm_override is not None
-                and (request.overrides is None or (
-                    request.overrides.provider is None and request.overrides.model is None
-                ))
-            )
-            else None
-        )
-        engine = build_engine_from_config(
+        engine = _build_request_engine(
             config,
-            llm=effective_llm,
+            llm_override=app.state.llm_override,
             registry=app.state.registry,
+            overrides=request.overrides,
+            llm_api_key=x_llm_api_key,
         )
 
         # Stateless mode when session_id is omitted
@@ -654,6 +755,16 @@ def create_app(
                 prompt=request.prompt,
                 session_messages=request.session_messages,
             )
+            if any(e.type == "error" and _is_provider_auth_error(e.content) for e in events):
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="LLM provider authentication failed",
+                )
+            if x_llm_api_key:
+                final_answer = _sanitize_secret(final_answer, x_llm_api_key)
+                for ev in events:
+                    if ev.content:
+                        ev.content = _sanitize_secret(ev.content, x_llm_api_key)
             return RunResponse(
                 agent_name=name,
                 final_answer=final_answer,
@@ -703,6 +814,17 @@ def create_app(
                 session_messages=history_llm,
             )
 
+            if any(e.type == "error" and _is_provider_auth_error(e.content) for e in events):
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="LLM provider authentication failed",
+                )
+            if x_llm_api_key:
+                final_answer = _sanitize_secret(final_answer, x_llm_api_key)
+                for ev in events:
+                    if ev.content:
+                        ev.content = _sanitize_secret(ev.content, x_llm_api_key)
+
             has_final = any(e.type == "final" for e in events)
             has_error = any(e.type == "error" for e in events)
             if has_final and not has_error:
@@ -733,6 +855,13 @@ def create_app(
         request: RunRequest,
         raw_request: Request,
         store: Annotated[SessionStore | None, Depends(get_optional_session_store)],
+        x_llm_api_key: Annotated[
+            str | None,
+            Header(
+                alias="X-LLM-API-Key",
+                description="Optional per-request LLM provider API key (never logged or persisted).",
+            ),
+        ] = None,
     ) -> StreamingResponse:
         """Stream an agent's execution step-by-step using Server-Sent Events (SSE)."""
         if name not in app.state.configs:
@@ -740,6 +869,8 @@ def create_app(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=f"Agent '{name}' not found",
             )
+
+        _validate_byok_transport(raw_request, x_llm_api_key, require_https_for_byok)
 
         config = _apply_overrides(
             app.state.configs[name],
@@ -751,20 +882,12 @@ def create_app(
             max_tokens_cap=max_tokens_cap,
             max_system_prompt_chars=max_system_prompt_chars,
         )
-        effective_llm = (
-            app.state.llm_override
-            if (
-                app.state.llm_override is not None
-                and (request.overrides is None or (
-                    request.overrides.provider is None and request.overrides.model is None
-                ))
-            )
-            else None
-        )
-        engine = build_engine_from_config(
+        engine = _build_request_engine(
             config,
-            llm=effective_llm,
+            llm_override=app.state.llm_override,
             registry=app.state.registry,
+            overrides=request.overrides,
+            llm_api_key=x_llm_api_key,
         )
 
         # Stateless streaming mode

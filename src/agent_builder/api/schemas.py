@@ -43,6 +43,8 @@ class RunOverrides(BaseModel):
 class RunRequest(BaseModel):
     """Payload for invoking an agent."""
 
+    model_config = ConfigDict(extra="forbid")
+
     prompt: str = Field(min_length=1, description="User instruction or prompt")
     session_messages: list[LLMMessage] = Field(
         default_factory=list,
