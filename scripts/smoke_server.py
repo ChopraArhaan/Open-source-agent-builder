@@ -28,7 +28,7 @@ from src.agent_builder.models import LLMMessage, LLMResponse, ToolCall, ToolSpec
 from src.agent_builder.tools.builtins import register_builtin_tools
 from src.agent_builder.tools.registry import ToolRegistry
 
-app_module = importlib.import_module("src.agent_builder.api.app")
+app_module: Any = importlib.import_module("src.agent_builder.api.app")
 
 
 class SmokeFakeProvider(BaseLLMProvider):
