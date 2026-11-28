@@ -56,3 +56,10 @@ traces/
 *.db-shm
 *.sqlite
 *.sqlite3
+
+# Web Playground
+web/node_modules/
+web/dist/
+web/coverage/
+web/playwright-report/
+web/test-results/
