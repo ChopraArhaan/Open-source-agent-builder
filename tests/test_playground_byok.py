@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import importlib
 import logging
 from typing import Any
 from unittest.mock import patch
@@ -19,6 +20,8 @@ from src.agent_builder.llm.openai import OpenAIProvider
 from src.agent_builder.memory import InMemorySessionStore
 from src.agent_builder.models import LLMMessage, LLMResponse, ToolSpec
 from src.agent_builder.observability.logger import mask_sensitive_data
+
+_APP_MODULE = importlib.import_module("src.agent_builder.api.app")
 
 
 def _make_app(
@@ -53,7 +56,7 @@ def test_byok_reaches_provider_factory_and_never_leaks(caplog: pytest.LogCapture
 
     with (
         caplog.at_level(logging.DEBUG),
-        patch("src.agent_builder.api.app.create_llm_provider") as mock_factory,
+        patch.object(_APP_MODULE, "create_llm_provider") as mock_factory,
     ):
         def _fake_factory(provider: str, model: str, **kwargs: Any) -> BaseLLMProvider:
             recorded_keys.append(kwargs.get("api_key"))
@@ -125,7 +128,7 @@ def test_byok_missing_key_and_provider_auth_error_mapped_cleanly() -> None:
         ) -> LLMResponse:
             raise RuntimeError(f"AuthenticationError [401]: bad key {secret_key}")
 
-    with patch("src.agent_builder.api.app.create_llm_provider") as mock_factory:
+    with patch.object(_APP_MODULE, "create_llm_provider") as mock_factory:
         mock_factory.return_value = _FailingAuthProvider(model="claude-3-5-haiku-20241022")
         r_auth = client.post(
             "/agents/test-agent/run",
@@ -159,9 +162,10 @@ def test_byok_concurrent_requests_isolated() -> None:
 
     async def _run() -> None:
         app = _make_app()
-        with patch("src.agent_builder.api.app.create_llm_provider") as mock_factory:
+        key_map = {"sk-a": "KEY_A", "sk-b": "KEY_B"}
+        with patch.object(_APP_MODULE, "create_llm_provider") as mock_factory:
             mock_factory.side_effect = lambda provider, model, **kw: _KeyEchoProvider(
-                "KEY_A" if kw["api_key"] == "sk-a" else "KEY_B"
+                key_map[kw["api_key"]]
             )
             async with httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=app),
@@ -191,7 +195,7 @@ def test_byok_https_refusal_flag(monkeypatch: pytest.MonkeyPatch) -> None:
     app = _make_app()
 
     async def _run() -> None:
-        with patch("src.agent_builder.api.app.create_llm_provider") as mock_factory:
+        with patch.object(_APP_MODULE, "create_llm_provider") as mock_factory:
             mock_factory.side_effect = lambda provider, model, **kw: FakeLLMProvider(
                 responses=["ok"], model=model
             )

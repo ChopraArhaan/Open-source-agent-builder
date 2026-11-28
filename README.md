@@ -359,7 +359,7 @@ curl -s -X POST "http://localhost:8000/agents/math-tutor/run" \
 ```
 
 ### 3. Opt-In Execution Trace (`include_trace`)
-Set `"include_trace": true` on `/run` or `/stream` to receive the `ExecutionTracer` summary (in `RunResponse.trace`, or as a final `event: trace` SSE chunk). System prompts and API keys are never included.
+Set `"include_trace": true` on `/run` or `/stream` to receive the `ExecutionTracer` summary (in `RunResponse.trace`, or as a final `event: trace` SSE chunk). `ExecutionTracer` has no dedicated `system_prompt` field (though provider output in a step's `thought` could repeat prompt content if echoed by the model), and API keys are never included.
 
 ```bash
 curl -N -s -X POST "http://localhost:8000/agents/math-tutor/stream" \

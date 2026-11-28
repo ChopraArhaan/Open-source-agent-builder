@@ -195,7 +195,7 @@ def _apply_overrides(
 
     if overrides.max_iterations is not None and overrides.max_iterations > max_iterations_cap:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            status_code=422,
             detail=(
                 f"Override max_iterations ({overrides.max_iterations}) exceeds "
                 f"server cap ({max_iterations_cap})"
@@ -203,7 +203,7 @@ def _apply_overrides(
         )
     if overrides.timeout_seconds is not None and overrides.timeout_seconds > max_timeout_cap:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            status_code=422,
             detail=(
                 f"Override timeout_seconds ({overrides.timeout_seconds}) exceeds "
                 f"server cap ({max_timeout_cap})"
@@ -211,7 +211,7 @@ def _apply_overrides(
         )
     if overrides.max_tokens is not None and overrides.max_tokens > max_tokens_cap:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            status_code=422,
             detail=(
                 f"Override max_tokens ({overrides.max_tokens}) exceeds "
                 f"server cap ({max_tokens_cap})"
@@ -222,7 +222,7 @@ def _apply_overrides(
         and len(overrides.system_prompt) > max_system_prompt_chars
     ):
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            status_code=422,
             detail=(
                 f"Override system_prompt length ({len(overrides.system_prompt)} chars) "
                 f"exceeds server cap ({max_system_prompt_chars} chars)"
@@ -234,7 +234,7 @@ def _apply_overrides(
         unknown = [t for t in overrides.tools if not registry.has(t)]
         if unknown:
             raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                status_code=422,
                 detail=(
                     f"Unknown tool(s) {unknown} in overrides. "
                     f"Available tools: {available_registry}"
@@ -245,7 +245,7 @@ def _apply_overrides(
             disallowed = [t for t in overrides.tools if t not in allowed_set]
             if disallowed:
                 raise HTTPException(
-                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    status_code=422,
                     detail=(
                         f"Tool(s) {disallowed} are not in agent '{base_config.name}' "
                         f"configured tools: {base_config.tools}"
@@ -398,7 +398,7 @@ def _build_request_engine(
             code = (
                 status.HTTP_401_UNAUTHORIZED
                 if "api key" in msg.lower()
-                else status.HTTP_422_UNPROCESSABLE_CONTENT
+                else 422
             )
             raise HTTPException(status_code=code, detail=msg) from exc
     elif (
@@ -414,7 +414,7 @@ def _build_request_engine(
             code = (
                 status.HTTP_401_UNAUTHORIZED
                 if "api key" in msg.lower()
-                else status.HTTP_422_UNPROCESSABLE_CONTENT
+                else 422
             )
             raise HTTPException(status_code=code, detail=msg) from exc
 
@@ -682,7 +682,7 @@ def create_app(
             )
         except (SessionValidationError, SessionLimitError) as exc:
             raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                status_code=422,
                 detail=str(exc),
             ) from exc
 
@@ -734,7 +734,7 @@ def create_app(
             session = await store.get_session(session_id)
         except SessionValidationError as exc:
             raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                status_code=422,
                 detail=str(exc),
             ) from exc
         except SessionNotFoundError as exc:
@@ -766,7 +766,7 @@ def create_app(
             await store.delete_session(session_id)
         except SessionValidationError as exc:
             raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                status_code=422,
                 detail=str(exc),
             ) from exc
         except SessionNotFoundError as exc:
@@ -851,7 +851,7 @@ def create_app(
             validated_id = validate_session_id(request.session_id)
         except SessionValidationError as exc:
             raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                status_code=422,
                 detail=str(exc),
             ) from exc
 
@@ -915,7 +915,7 @@ def create_app(
                     )
                 except SessionLimitError as exc:
                     raise HTTPException(
-                        status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                        status_code=422,
                         detail=str(exc),
                     ) from exc
 
@@ -1011,7 +1011,7 @@ def create_app(
             initial_session = await active_store.get_session(validated_id)
         except SessionValidationError as exc:
             raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                status_code=422,
                 detail=str(exc),
             ) from exc
         except SessionNotFoundError as exc:
