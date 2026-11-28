@@ -3,10 +3,41 @@
 from datetime import datetime
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from src.agent_builder.memory.models import StoredMessage
 from src.agent_builder.models import LLMMessage, RunEvent
+
+
+class RunOverrides(BaseModel):
+    """Per-request execution, LLM, and tool overrides."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    temperature: float | None = Field(default=None, ge=0.0, le=2.0)
+    max_tokens: int | None = Field(default=None, gt=0)
+    max_iterations: int | None = Field(default=None, ge=1)
+    timeout_seconds: float | None = Field(default=None, gt=0.0)
+    max_repeats: int | None = Field(default=None, ge=2)
+    system_prompt: str | None = Field(default=None, min_length=1)
+    provider: str | None = Field(default=None, min_length=1)
+    model: str | None = Field(default=None, min_length=1)
+    tools: list[str] | None = None
+
+    @field_validator("tools")
+    @classmethod
+    def _validate_unique_tools(cls, v: list[str] | None) -> list[str] | None:
+        if v is None:
+            return None
+        seen: set[str] = set()
+        duplicates: list[str] = []
+        for tool in v:
+            if tool in seen and tool not in duplicates:
+                duplicates.append(tool)
+            seen.add(tool)
+        if duplicates:
+            raise ValueError(f"Duplicate tools found in overrides: {duplicates}")
+        return v
 
 
 class RunRequest(BaseModel):
@@ -20,6 +51,10 @@ class RunRequest(BaseModel):
     session_id: str | None = Field(
         default=None,
         description="Optional persisted session ID for multi-turn memory",
+    )
+    overrides: RunOverrides | None = Field(
+        default=None,
+        description="Optional per-request execution, LLM, and tool overrides",
     )
 
 

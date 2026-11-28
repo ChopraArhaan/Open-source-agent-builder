@@ -29,6 +29,7 @@ from fastapi.responses import StreamingResponse
 from src.agent_builder.api.schemas import (
     AgentSummary,
     CreateSessionRequest,
+    RunOverrides,
     RunRequest,
     RunResponse,
     SessionResponse,
@@ -131,6 +132,144 @@ def _parse_optional_int_env(name: str) -> int | None:
     if val < 0:
         raise ValueError(f"{name} must be >= 0")
     return val
+
+
+DEFAULT_MAX_ITERATIONS_CAP = 50
+DEFAULT_MAX_TIMEOUT_CAP = 300.0
+DEFAULT_MAX_TOKENS_CAP = 32768
+DEFAULT_MAX_SYSTEM_PROMPT_CHARS = 16000
+
+
+def _parse_bool_env(name: str, default: bool = False) -> bool:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _parse_int_env_with_default(name: str, default: int) -> int:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    val = int(raw)
+    if val <= 0:
+        raise ValueError(f"{name} must be > 0")
+    return val
+
+
+def _parse_float_env_with_default(name: str, default: float) -> float:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    val = float(raw)
+    if not math.isfinite(val) or val <= 0:
+        raise ValueError(f"{name} must be a finite number > 0")
+    return val
+
+
+def _apply_overrides(
+    base_config: AgentConfig,
+    overrides: RunOverrides | None,
+    registry: ToolRegistry,
+    *,
+    allow_any_tool: bool,
+    max_iterations_cap: int,
+    max_timeout_cap: float,
+    max_tokens_cap: int,
+    max_system_prompt_chars: int,
+) -> AgentConfig:
+    """Validate and apply per-request overrides to a deep copy of AgentConfig."""
+    if overrides is None:
+        return base_config
+
+    if overrides.max_iterations is not None and overrides.max_iterations > max_iterations_cap:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=(
+                f"Override max_iterations ({overrides.max_iterations}) exceeds "
+                f"server cap ({max_iterations_cap})"
+            ),
+        )
+    if overrides.timeout_seconds is not None and overrides.timeout_seconds > max_timeout_cap:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=(
+                f"Override timeout_seconds ({overrides.timeout_seconds}) exceeds "
+                f"server cap ({max_timeout_cap})"
+            ),
+        )
+    if overrides.max_tokens is not None and overrides.max_tokens > max_tokens_cap:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=(
+                f"Override max_tokens ({overrides.max_tokens}) exceeds "
+                f"server cap ({max_tokens_cap})"
+            ),
+        )
+    if (
+        overrides.system_prompt is not None
+        and len(overrides.system_prompt) > max_system_prompt_chars
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=(
+                f"Override system_prompt length ({len(overrides.system_prompt)} chars) "
+                f"exceeds server cap ({max_system_prompt_chars} chars)"
+            ),
+        )
+
+    if overrides.tools is not None:
+        available_registry = sorted(s.name for s in registry.list_specs())
+        unknown = [t for t in overrides.tools if not registry.has(t)]
+        if unknown:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=(
+                    f"Unknown tool(s) {unknown} in overrides. "
+                    f"Available tools: {available_registry}"
+                ),
+            )
+        if not allow_any_tool:
+            allowed_set = set(base_config.tools)
+            disallowed = [t for t in overrides.tools if t not in allowed_set]
+            if disallowed:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail=(
+                        f"Tool(s) {disallowed} are not in agent '{base_config.name}' "
+                        f"configured tools: {base_config.tools}"
+                    ),
+                )
+
+    llm_updates: dict[str, object] = {}
+    if overrides.provider is not None:
+        llm_updates["provider"] = overrides.provider
+    if overrides.model is not None:
+        llm_updates["model"] = overrides.model
+    if overrides.temperature is not None:
+        llm_updates["temperature"] = overrides.temperature
+    if overrides.max_tokens is not None:
+        llm_updates["max_tokens"] = overrides.max_tokens
+
+    exec_updates: dict[str, object] = {}
+    if overrides.max_iterations is not None:
+        exec_updates["max_iterations"] = overrides.max_iterations
+    if overrides.timeout_seconds is not None:
+        exec_updates["timeout_seconds"] = overrides.timeout_seconds
+    if overrides.max_repeats is not None:
+        exec_updates["max_repeats"] = overrides.max_repeats
+
+    config_updates: dict[str, object] = {}
+    if llm_updates:
+        config_updates["llm"] = base_config.llm.model_copy(update=llm_updates)
+    if exec_updates:
+        config_updates["execution"] = base_config.execution.model_copy(update=exec_updates)
+    if overrides.system_prompt is not None:
+        config_updates["system_prompt"] = overrides.system_prompt
+    if overrides.tools is not None:
+        config_updates["tools"] = list(overrides.tools)
+
+    return base_config.model_copy(update=config_updates)
 
 
 def _parse_optional_ttl_days(name: str = "AGENT_BUILDER_SESSION_TTL_DAYS") -> float | None:
@@ -277,6 +416,19 @@ def create_app(
         max_history_chars
         if max_history_chars is not None
         else _parse_optional_int_env("AGENT_BUILDER_MAX_HISTORY_CHARS")
+    )
+    allow_any_tool = _parse_bool_env("AGENT_BUILDER_ALLOW_ANY_TOOL", default=False)
+    max_iterations_cap = _parse_int_env_with_default(
+        "AGENT_BUILDER_MAX_ITERATIONS_CAP", DEFAULT_MAX_ITERATIONS_CAP
+    )
+    max_timeout_cap = _parse_float_env_with_default(
+        "AGENT_BUILDER_MAX_TIMEOUT_CAP", DEFAULT_MAX_TIMEOUT_CAP
+    )
+    max_tokens_cap = _parse_int_env_with_default(
+        "AGENT_BUILDER_MAX_TOKENS_CAP", DEFAULT_MAX_TOKENS_CAP
+    )
+    max_system_prompt_chars = _parse_int_env_with_default(
+        "AGENT_BUILDER_MAX_SYSTEM_PROMPT_CHARS", DEFAULT_MAX_SYSTEM_PROMPT_CHARS
     )
 
     lock_manager = _SessionLockManager()
@@ -470,10 +622,29 @@ def create_app(
                 detail=f"Agent '{name}' not found",
             )
 
-        config = app.state.configs[name]
+        config = _apply_overrides(
+            app.state.configs[name],
+            request.overrides,
+            app.state.registry,
+            allow_any_tool=allow_any_tool,
+            max_iterations_cap=max_iterations_cap,
+            max_timeout_cap=max_timeout_cap,
+            max_tokens_cap=max_tokens_cap,
+            max_system_prompt_chars=max_system_prompt_chars,
+        )
+        effective_llm = (
+            app.state.llm_override
+            if (
+                app.state.llm_override is not None
+                and (request.overrides is None or (
+                    request.overrides.provider is None and request.overrides.model is None
+                ))
+            )
+            else None
+        )
         engine = build_engine_from_config(
             config,
-            llm=app.state.llm_override,
+            llm=effective_llm,
             registry=app.state.registry,
         )
 
@@ -570,10 +741,29 @@ def create_app(
                 detail=f"Agent '{name}' not found",
             )
 
-        config = app.state.configs[name]
+        config = _apply_overrides(
+            app.state.configs[name],
+            request.overrides,
+            app.state.registry,
+            allow_any_tool=allow_any_tool,
+            max_iterations_cap=max_iterations_cap,
+            max_timeout_cap=max_timeout_cap,
+            max_tokens_cap=max_tokens_cap,
+            max_system_prompt_chars=max_system_prompt_chars,
+        )
+        effective_llm = (
+            app.state.llm_override
+            if (
+                app.state.llm_override is not None
+                and (request.overrides is None or (
+                    request.overrides.provider is None and request.overrides.model is None
+                ))
+            )
+            else None
+        )
         engine = build_engine_from_config(
             config,
-            llm=app.state.llm_override,
+            llm=effective_llm,
             registry=app.state.registry,
         )
 
