@@ -140,6 +140,12 @@ DEFAULT_MAX_ITERATIONS_CAP = 50
 DEFAULT_MAX_TIMEOUT_CAP = 300.0
 DEFAULT_MAX_TOKENS_CAP = 32768
 DEFAULT_MAX_SYSTEM_PROMPT_CHARS = 16000
+DEFAULT_DEV_CORS_ORIGINS = [
+    "http://localhost:3000",
+    "http://localhost:5173",
+    "http://127.0.0.1:3000",
+    "http://127.0.0.1:5173",
+]
 
 
 def _parse_bool_env(name: str, default: bool = False) -> bool:
@@ -435,16 +441,18 @@ def create_app(
         lifespan=lifespan,
     )
 
-    # 1. Configurable CORS: Default to no allowed origins; never allow '*' with credentials
+    # 1. Configurable CORS: Default to common localhost dev origins; never allow '*' with credentials
     effective_cors_origins: list[str] = []
     if cors_origins is not None:
         if isinstance(cors_origins, str):
             effective_cors_origins = [o.strip() for o in cors_origins.split(",") if o.strip()]
         else:
             effective_cors_origins = [o.strip() for o in cors_origins if o.strip()]
-    elif os.getenv("CORS_ORIGINS"):
+    elif os.getenv("CORS_ORIGINS") is not None:
         raw_cors = os.getenv("CORS_ORIGINS", "")
         effective_cors_origins = [o.strip() for o in raw_cors.split(",") if o.strip()]
+    else:
+        effective_cors_origins = list(DEFAULT_DEV_CORS_ORIGINS)
 
     if effective_cors_origins:
         # Never allow credentials when wildcard origin is present
@@ -453,8 +461,9 @@ def create_app(
             CORSMiddleware,
             allow_origins=effective_cors_origins,
             allow_credentials=allow_creds,
-            allow_methods=["*"],
-            allow_headers=["*"],
+            allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+            allow_headers=["Content-Type", "Authorization", "X-API-Key", "X-LLM-API-Key"],
+            expose_headers=[],
         )
     else:
         app.add_middleware(
