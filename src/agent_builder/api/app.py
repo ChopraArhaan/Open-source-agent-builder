@@ -10,7 +10,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import TracebackType
-from typing import Annotated, cast
+from typing import Annotated, Any, cast
 
 from fastapi import (
     APIRouter,
@@ -56,6 +56,8 @@ from src.agent_builder.memory import (
     to_llm_messages,
 )
 from src.agent_builder.memory.models import validate_session_id
+from src.agent_builder.models import LLMMessage, RunEvent
+from src.agent_builder.observability import ExecutionTracer, trace_stream
 from src.agent_builder.tools import default_registry
 from src.agent_builder.tools.registry import ToolRegistry
 
@@ -326,6 +328,49 @@ def _validate_byok_transport(
                 "X-LLM-API-Key requires HTTPS when AGENT_BUILDER_REQUIRE_HTTPS_FOR_BYOK is enabled"
             ),
         )
+
+
+def _sanitize_trace(trace_dict: dict[str, Any], secret: str | None) -> dict[str, Any]:
+    """Ensure a per-request secret never appears inside a serialized trace."""
+    if not secret:
+        return trace_dict
+    raw = json.dumps(trace_dict, default=str)
+    if secret in raw:
+        raw = raw.replace(secret, "[REDACTED]")
+    return cast(dict[str, Any], json.loads(raw))
+
+
+async def _execute_run(
+    engine: ReActEngine,
+    *,
+    agent_name: str,
+    prompt: str,
+    session_messages: list[LLMMessage] | None,
+    include_trace: bool,
+    secret: str | None,
+) -> tuple[str, list[RunEvent], dict[str, Any] | None]:
+    """Run the engine and optionally collect an ExecutionTracer trace."""
+    if not include_trace:
+        final_answer, events = await engine.run(
+            prompt=prompt,
+            session_messages=session_messages,
+        )
+        return final_answer, events, None
+
+    tracer = ExecutionTracer(agent=agent_name)
+    collected_events: list[RunEvent] = []
+    final_answer = ""
+    async for event in trace_stream(
+        engine.run_stream(prompt=prompt, session_messages=session_messages),
+        tracer,
+    ):
+        collected_events.append(event)
+        if event.type == "final":
+            final_answer = event.content or ""
+        elif event.type == "error" and not final_answer:
+            final_answer = f"Error: {event.content}"
+
+    return final_answer, collected_events, _sanitize_trace(tracer.to_dict(), secret)
 
 
 def _build_request_engine(
@@ -774,9 +819,13 @@ def create_app(
 
         # Stateless mode when session_id is omitted
         if request.session_id is None:
-            final_answer, events = await engine.run(
+            final_answer, events, trace_data = await _execute_run(
+                engine,
+                agent_name=name,
                 prompt=request.prompt,
                 session_messages=request.session_messages,
+                include_trace=request.include_trace,
+                secret=x_llm_api_key,
             )
             if any(e.type == "error" and _is_provider_auth_error(e.content) for e in events):
                 raise HTTPException(
@@ -792,6 +841,7 @@ def create_app(
                 agent_name=name,
                 final_answer=final_answer,
                 events=events,
+                trace=trace_data,
             )
 
         active_store = store if store is not None else get_session_store(raw_request)
@@ -832,9 +882,13 @@ def create_app(
             if request.session_messages:
                 history_llm.extend(request.session_messages)
 
-            final_answer, events = await engine.run(
+            final_answer, events, trace_data = await _execute_run(
+                engine,
+                agent_name=name,
                 prompt=request.prompt,
                 session_messages=history_llm,
+                include_trace=request.include_trace,
+                secret=x_llm_api_key,
             )
 
             if any(e.type == "error" and _is_provider_auth_error(e.content) for e in events):
@@ -870,6 +924,7 @@ def create_app(
                 final_answer=final_answer,
                 events=events,
                 session_id=validated_id,
+                trace=trace_data,
             )
 
     @api_router.post("/agents/{name}/stream", tags=["Execution"])
@@ -916,12 +971,28 @@ def create_app(
         # Stateless streaming mode
         if request.session_id is None:
             async def stateless_sse_generator() -> AsyncGenerator[str, None]:
-                async for event in engine.run_stream(
-                    prompt=request.prompt,
-                    session_messages=request.session_messages,
-                ):
-                    payload = event.model_dump(mode="json")
-                    yield f"event: {event.type}\ndata: {json.dumps(payload)}\n\n"
+                tracer = ExecutionTracer(agent=name) if request.include_trace else None
+                if tracer is not None:
+                    app.state._last_tracer = tracer
+                try:
+                    async for event in engine.run_stream(
+                        prompt=request.prompt,
+                        session_messages=request.session_messages,
+                    ):
+                        if x_llm_api_key and event.content:
+                            event.content = _sanitize_secret(event.content, x_llm_api_key)
+                        if tracer is not None:
+                            tracer.observe(event)
+                        payload = event.model_dump(mode="json")
+                        yield f"event: {event.type}\ndata: {json.dumps(payload)}\n\n"
+
+                    if tracer is not None:
+                        tracer.finalize()
+                        trace_payload = _sanitize_trace(tracer.to_dict(), x_llm_api_key)
+                        yield f"event: trace\ndata: {json.dumps(trace_payload)}\n\n"
+                finally:
+                    if tracer is not None:
+                        tracer.finalize()
 
             return StreamingResponse(
                 stateless_sse_generator(),
@@ -972,30 +1043,46 @@ def create_app(
 
                 final_content: str | None = None
                 has_error = False
+                tracer = ExecutionTracer(agent=name) if request.include_trace else None
+                if tracer is not None:
+                    app.state._last_tracer = tracer
 
-                async for event in engine.run_stream(
-                    prompt=request.prompt,
-                    session_messages=history_llm,
-                ):
-                    if event.type == "error":
-                        has_error = True
-                    elif event.type == "final":
-                        final_content = event.content or ""
+                try:
+                    async for event in engine.run_stream(
+                        prompt=request.prompt,
+                        session_messages=history_llm,
+                    ):
+                        if x_llm_api_key and event.content:
+                            event.content = _sanitize_secret(event.content, x_llm_api_key)
+                        if tracer is not None:
+                            tracer.observe(event)
+                        if event.type == "error":
+                            has_error = True
+                        elif event.type == "final":
+                            final_content = event.content or ""
 
-                    payload = event.model_dump(mode="json")
-                    if event.type == "final":
-                        payload["session_id"] = validated_id
-                    yield f"event: {event.type}\ndata: {json.dumps(payload)}\n\n"
+                        payload = event.model_dump(mode="json")
+                        if event.type == "final":
+                            payload["session_id"] = validated_id
+                        yield f"event: {event.type}\ndata: {json.dumps(payload)}\n\n"
 
-                # Persist ONLY after the stream completes normally with a final event
-                if final_content is not None and not has_error:
-                    await active_store.append_messages(
-                        validated_id,
-                        [
-                            StoredMessage(role="user", content=request.prompt),
-                            StoredMessage(role="assistant", content=final_content),
-                        ],
-                    )
+                    # Persist ONLY after the stream completes normally with a final event
+                    if final_content is not None and not has_error:
+                        await active_store.append_messages(
+                            validated_id,
+                            [
+                                StoredMessage(role="user", content=request.prompt),
+                                StoredMessage(role="assistant", content=final_content),
+                            ],
+                        )
+
+                    if tracer is not None:
+                        tracer.finalize()
+                        trace_payload = _sanitize_trace(tracer.to_dict(), x_llm_api_key)
+                        yield f"event: trace\ndata: {json.dumps(trace_payload)}\n\n"
+                finally:
+                    if tracer is not None:
+                        tracer.finalize()
 
         return StreamingResponse(
             session_sse_generator(),

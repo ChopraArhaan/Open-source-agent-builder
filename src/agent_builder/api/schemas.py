@@ -59,6 +59,10 @@ class RunRequest(BaseModel):
         default=None,
         description="Optional per-request execution, LLM, and tool overrides",
     )
+    include_trace: bool = Field(
+        default=False,
+        description="Include ExecutionTracer summary in the response or final SSE event",
+    )
 
 
 class RunResponse(BaseModel):
@@ -68,6 +72,7 @@ class RunResponse(BaseModel):
     final_answer: str
     events: list[RunEvent]
     session_id: str | None = None
+    trace: dict[str, Any] | None = None
 
 
 class CreateSessionRequest(BaseModel):
