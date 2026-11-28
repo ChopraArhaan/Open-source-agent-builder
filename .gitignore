@@ -58,6 +58,7 @@ traces/
 *.sqlite3
 
 # Web Playground
+!web/src/lib/
 web/node_modules/
 web/dist/
 web/coverage/
