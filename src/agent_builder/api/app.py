@@ -29,6 +29,7 @@ from fastapi.responses import StreamingResponse
 from src.agent_builder.api.schemas import (
     AgentSummary,
     CreateSessionRequest,
+    ProviderSummary,
     RunOverrides,
     RunRequest,
     RunResponse,
@@ -571,6 +572,9 @@ def create_app(
                 tools=cfg.tools,
                 provider=cfg.llm.provider,
                 model=cfg.llm.model,
+                temperature=cfg.llm.temperature,
+                max_tokens=cfg.llm.max_tokens,
+                execution=cfg.execution,
             )
             for cfg in app.state.configs.values()
         ]
@@ -597,6 +601,16 @@ def create_app(
                 timeout_seconds=s.timeout_seconds,
             )
             for s in specs
+        ]
+
+    @api_router.get("/providers", response_model=list[ProviderSummary], tags=["Providers"])
+    async def list_providers() -> list[ProviderSummary]:
+        """List supported LLM providers and whether each requires an API key."""
+        return [
+            ProviderSummary(name="openai", requires_api_key=True, env_var="OPENAI_API_KEY"),
+            ProviderSummary(name="anthropic", requires_api_key=True, env_var="ANTHROPIC_API_KEY"),
+            ProviderSummary(name="gemini", requires_api_key=True, env_var="GEMINI_API_KEY"),
+            ProviderSummary(name="fake", requires_api_key=False, env_var=None),
         ]
 
     # 6. Session Management Endpoints

@@ -62,3 +62,45 @@ def test_cors_env_override(monkeypatch: pytest.MonkeyPatch) -> None:
         },
     )
     assert r_local.headers.get("access-control-allow-origin") is None
+
+
+def test_metadata_routes_agents_tools_providers() -> None:
+    """Metadata routes return non-secret agent params, tool JSON schemas, and providers."""
+    from src.agent_builder.config.schema import AgentConfig, ExecutionConfig, LLMConfig
+    from src.agent_builder.tools.builtins import register_builtin_tools
+    from src.agent_builder.tools.registry import ToolRegistry
+
+    registry = ToolRegistry()
+    register_builtin_tools(registry)
+    configs = {
+        "math-agent": AgentConfig(
+            name="math-agent",
+            version="1.0.0",
+            description="Math helper",
+            llm=LLMConfig(provider="openai", model="gpt-4o-mini", temperature=0.3, max_tokens=1000),
+            system_prompt="Secret prompt",
+            tools=["calculator"],
+            execution=ExecutionConfig(max_iterations=7, timeout_seconds=45.0, max_repeats=3),
+        )
+    }
+    app = create_app(registry=registry, configs=configs)
+    client = TestClient(app)
+
+    agents = client.get("/agents").json()
+    assert len(agents) == 1
+    assert agents[0]["temperature"] == 0.3
+    assert agents[0]["max_tokens"] == 1000
+    assert agents[0]["execution"]["max_iterations"] == 7
+    assert "api_key" not in str(agents[0]).lower()
+
+    tools = client.get("/tools").json()
+    assert any(t["name"] == "calculator" and "properties" in t["parameters"] for t in tools)
+
+    providers = client.get("/providers").json()
+    by_name = {p["name"]: p for p in providers}
+    assert set(by_name.keys()) == {"openai", "anthropic", "gemini", "fake"}
+    assert by_name["openai"]["requires_api_key"] is True
+    assert by_name["anthropic"]["requires_api_key"] is True
+    assert by_name["gemini"]["requires_api_key"] is True
+    assert by_name["fake"]["requires_api_key"] is False
+    assert all("models" not in p for p in providers)

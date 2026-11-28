@@ -5,6 +5,7 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from src.agent_builder.config.schema import ExecutionConfig
 from src.agent_builder.memory.models import StoredMessage
 from src.agent_builder.models import LLMMessage, RunEvent
 
@@ -110,6 +111,17 @@ class AgentSummary(BaseModel):
     tools: list[str]
     provider: str
     model: str
+    temperature: float
+    max_tokens: int | None = None
+    execution: ExecutionConfig
+
+
+class ProviderSummary(BaseModel):
+    """Supported LLM provider metadata for the UI (no hardcoded model lists)."""
+
+    name: str
+    requires_api_key: bool
+    env_var: str | None = None
 
 
 class ToolSummary(BaseModel):
