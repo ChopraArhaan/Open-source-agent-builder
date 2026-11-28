@@ -10,7 +10,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import TracebackType
-from typing import Annotated, cast
+from typing import Annotated, Any, cast
 
 from fastapi import (
     APIRouter,
@@ -29,6 +29,8 @@ from fastapi.responses import StreamingResponse
 from src.agent_builder.api.schemas import (
     AgentSummary,
     CreateSessionRequest,
+    ProviderSummary,
+    RunOverrides,
     RunRequest,
     RunResponse,
     SessionResponse,
@@ -40,6 +42,8 @@ from src.agent_builder.config.loader import (
     scan_agents_dir,
 )
 from src.agent_builder.config.schema import AgentConfig
+from src.agent_builder.engine.react import ReActEngine
+from src.agent_builder.llm import create_llm_provider
 from src.agent_builder.llm.base import BaseLLMProvider
 from src.agent_builder.memory import (
     SessionLimitError,
@@ -52,6 +56,8 @@ from src.agent_builder.memory import (
     to_llm_messages,
 )
 from src.agent_builder.memory.models import validate_session_id
+from src.agent_builder.models import LLMMessage, RunEvent
+from src.agent_builder.observability import ExecutionTracer, trace_stream
 from src.agent_builder.tools import default_registry
 from src.agent_builder.tools.registry import ToolRegistry
 
@@ -133,6 +139,288 @@ def _parse_optional_int_env(name: str) -> int | None:
     return val
 
 
+DEFAULT_MAX_ITERATIONS_CAP = 50
+DEFAULT_MAX_TIMEOUT_CAP = 300.0
+DEFAULT_MAX_TOKENS_CAP = 32768
+DEFAULT_MAX_SYSTEM_PROMPT_CHARS = 16000
+DEFAULT_DEV_CORS_ORIGINS = [
+    "http://localhost:3000",
+    "http://localhost:5173",
+    "http://127.0.0.1:3000",
+    "http://127.0.0.1:5173",
+]
+
+
+def _parse_bool_env(name: str, default: bool = False) -> bool:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _parse_int_env_with_default(name: str, default: int) -> int:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    val = int(raw)
+    if val <= 0:
+        raise ValueError(f"{name} must be > 0")
+    return val
+
+
+def _parse_float_env_with_default(name: str, default: float) -> float:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    val = float(raw)
+    if not math.isfinite(val) or val <= 0:
+        raise ValueError(f"{name} must be a finite number > 0")
+    return val
+
+
+def _apply_overrides(
+    base_config: AgentConfig,
+    overrides: RunOverrides | None,
+    registry: ToolRegistry,
+    *,
+    allow_any_tool: bool,
+    max_iterations_cap: int,
+    max_timeout_cap: float,
+    max_tokens_cap: int,
+    max_system_prompt_chars: int,
+) -> AgentConfig:
+    """Validate and apply per-request overrides to a deep copy of AgentConfig."""
+    if overrides is None:
+        return base_config
+
+    if overrides.max_iterations is not None and overrides.max_iterations > max_iterations_cap:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"Override max_iterations ({overrides.max_iterations}) exceeds "
+                f"server cap ({max_iterations_cap})"
+            ),
+        )
+    if overrides.timeout_seconds is not None and overrides.timeout_seconds > max_timeout_cap:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"Override timeout_seconds ({overrides.timeout_seconds}) exceeds "
+                f"server cap ({max_timeout_cap})"
+            ),
+        )
+    if overrides.max_tokens is not None and overrides.max_tokens > max_tokens_cap:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"Override max_tokens ({overrides.max_tokens}) exceeds "
+                f"server cap ({max_tokens_cap})"
+            ),
+        )
+    if (
+        overrides.system_prompt is not None
+        and len(overrides.system_prompt) > max_system_prompt_chars
+    ):
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"Override system_prompt length ({len(overrides.system_prompt)} chars) "
+                f"exceeds server cap ({max_system_prompt_chars} chars)"
+            ),
+        )
+
+    if overrides.tools is not None:
+        available_registry = sorted(s.name for s in registry.list_specs())
+        unknown = [t for t in overrides.tools if not registry.has(t)]
+        if unknown:
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    f"Unknown tool(s) {unknown} in overrides. "
+                    f"Available tools: {available_registry}"
+                ),
+            )
+        if not allow_any_tool:
+            allowed_set = set(base_config.tools)
+            disallowed = [t for t in overrides.tools if t not in allowed_set]
+            if disallowed:
+                raise HTTPException(
+                    status_code=422,
+                    detail=(
+                        f"Tool(s) {disallowed} are not in agent '{base_config.name}' "
+                        f"configured tools: {base_config.tools}"
+                    ),
+                )
+
+    llm_updates: dict[str, object] = {}
+    if overrides.provider is not None:
+        llm_updates["provider"] = overrides.provider
+    if overrides.model is not None:
+        llm_updates["model"] = overrides.model
+    if overrides.temperature is not None:
+        llm_updates["temperature"] = overrides.temperature
+    if overrides.max_tokens is not None:
+        llm_updates["max_tokens"] = overrides.max_tokens
+
+    exec_updates: dict[str, object] = {}
+    if overrides.max_iterations is not None:
+        exec_updates["max_iterations"] = overrides.max_iterations
+    if overrides.timeout_seconds is not None:
+        exec_updates["timeout_seconds"] = overrides.timeout_seconds
+    if overrides.max_repeats is not None:
+        exec_updates["max_repeats"] = overrides.max_repeats
+
+    config_updates: dict[str, object] = {}
+    if llm_updates:
+        config_updates["llm"] = base_config.llm.model_copy(update=llm_updates)
+    if exec_updates:
+        config_updates["execution"] = base_config.execution.model_copy(update=exec_updates)
+    if overrides.system_prompt is not None:
+        config_updates["system_prompt"] = overrides.system_prompt
+    if overrides.tools is not None:
+        config_updates["tools"] = list(overrides.tools)
+
+    return base_config.model_copy(update=config_updates)
+
+
+def _sanitize_secret(text: str, secret: str | None) -> str:
+    """Ensure a per-request secret never appears in any error or response string."""
+    if secret and secret in text:
+        return text.replace(secret, "[REDACTED]")
+    return text
+
+
+def _is_provider_auth_error(text: str | None) -> bool:
+    if not text:
+        return False
+    lower = text.lower()
+    return any(
+        marker in lower
+        for marker in (
+            "[401]",
+            "[403]",
+            "status_code=401",
+            "status_code=403",
+            "authenticationerror",
+            "permissiondeniederror",
+            "invalid api key",
+            "invalid_api_key",
+            "incorrect api key",
+            "unauthenticated",
+            "unauthorized",
+        )
+    )
+
+
+def _validate_byok_transport(
+    raw_request: Request,
+    llm_api_key: str | None,
+    require_https: bool,
+) -> None:
+    if not llm_api_key or not require_https:
+        return
+    scheme = raw_request.url.scheme.lower()
+    host = (raw_request.url.hostname or "").lower()
+    if scheme != "https" and host not in {"localhost", "127.0.0.1", "::1"}:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                "X-LLM-API-Key requires HTTPS when AGENT_BUILDER_REQUIRE_HTTPS_FOR_BYOK is enabled"
+            ),
+        )
+
+
+def _sanitize_trace(trace_dict: dict[str, Any], secret: str | None) -> dict[str, Any]:
+    """Ensure a per-request secret never appears inside a serialized trace."""
+    if not secret:
+        return trace_dict
+    raw = json.dumps(trace_dict, default=str)
+    if secret in raw:
+        raw = raw.replace(secret, "[REDACTED]")
+    return cast(dict[str, Any], json.loads(raw))
+
+
+async def _execute_run(
+    engine: ReActEngine,
+    *,
+    agent_name: str,
+    prompt: str,
+    session_messages: list[LLMMessage] | None,
+    include_trace: bool,
+    secret: str | None,
+) -> tuple[str, list[RunEvent], dict[str, Any] | None]:
+    """Run the engine and optionally collect an ExecutionTracer trace."""
+    if not include_trace:
+        final_answer, events = await engine.run(
+            prompt=prompt,
+            session_messages=session_messages,
+        )
+        return final_answer, events, None
+
+    tracer = ExecutionTracer(agent=agent_name)
+    collected_events: list[RunEvent] = []
+    final_answer = ""
+    async for event in trace_stream(
+        engine.run_stream(prompt=prompt, session_messages=session_messages),
+        tracer,
+    ):
+        collected_events.append(event)
+        if event.type == "final":
+            final_answer = event.content or ""
+        elif event.type == "error" and not final_answer:
+            final_answer = f"Error: {event.content}"
+
+    return final_answer, collected_events, _sanitize_trace(tracer.to_dict(), secret)
+
+
+def _build_request_engine(
+    config: AgentConfig,
+    *,
+    llm_override: BaseLLMProvider | None,
+    registry: ToolRegistry,
+    overrides: RunOverrides | None,
+    llm_api_key: str | None,
+) -> ReActEngine:
+    """Build a request-scoped ReActEngine, using BYO key if provided."""
+    effective_llm: BaseLLMProvider | None = None
+    if llm_api_key is not None:
+        llm_kwargs: dict[str, object] = {"temperature": config.llm.temperature, "api_key": llm_api_key}
+        if config.llm.max_tokens is not None:
+            llm_kwargs["max_tokens"] = config.llm.max_tokens
+        try:
+            effective_llm = create_llm_provider(
+                provider=config.llm.provider,
+                model=config.llm.model,
+                **llm_kwargs,
+            )
+        except ValueError as exc:
+            msg = _sanitize_secret(str(exc), llm_api_key)
+            code = (
+                status.HTTP_401_UNAUTHORIZED
+                if "api key" in msg.lower()
+                else 422
+            )
+            raise HTTPException(status_code=code, detail=msg) from exc
+    elif (
+        llm_override is not None
+        and (overrides is None or (overrides.provider is None and overrides.model is None))
+    ):
+        effective_llm = llm_override
+    else:
+        try:
+            return build_engine_from_config(config, llm=None, registry=registry)
+        except ValueError as exc:
+            msg = str(exc)
+            code = (
+                status.HTTP_401_UNAUTHORIZED
+                if "api key" in msg.lower()
+                else 422
+            )
+            raise HTTPException(status_code=code, detail=msg) from exc
+
+    return build_engine_from_config(config, llm=effective_llm, registry=registry)
+
+
 def _parse_optional_ttl_days(name: str = "AGENT_BUILDER_SESSION_TTL_DAYS") -> float | None:
     raw = os.getenv(name)
     if raw is None or not raw.strip():
@@ -199,16 +487,18 @@ def create_app(
         lifespan=lifespan,
     )
 
-    # 1. Configurable CORS: Default to no allowed origins; never allow '*' with credentials
+    # 1. Configurable CORS: Default to common localhost dev origins; never allow '*' with credentials
     effective_cors_origins: list[str] = []
     if cors_origins is not None:
         if isinstance(cors_origins, str):
             effective_cors_origins = [o.strip() for o in cors_origins.split(",") if o.strip()]
         else:
             effective_cors_origins = [o.strip() for o in cors_origins if o.strip()]
-    elif os.getenv("CORS_ORIGINS"):
+    elif os.getenv("CORS_ORIGINS") is not None:
         raw_cors = os.getenv("CORS_ORIGINS", "")
         effective_cors_origins = [o.strip() for o in raw_cors.split(",") if o.strip()]
+    else:
+        effective_cors_origins = list(DEFAULT_DEV_CORS_ORIGINS)
 
     if effective_cors_origins:
         # Never allow credentials when wildcard origin is present
@@ -217,8 +507,9 @@ def create_app(
             CORSMiddleware,
             allow_origins=effective_cors_origins,
             allow_credentials=allow_creds,
-            allow_methods=["*"],
-            allow_headers=["*"],
+            allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+            allow_headers=["Content-Type", "Authorization", "X-API-Key", "X-LLM-API-Key"],
+            expose_headers=[],
         )
     else:
         app.add_middleware(
@@ -278,6 +569,22 @@ def create_app(
         if max_history_chars is not None
         else _parse_optional_int_env("AGENT_BUILDER_MAX_HISTORY_CHARS")
     )
+    allow_any_tool = _parse_bool_env("AGENT_BUILDER_ALLOW_ANY_TOOL", default=False)
+    max_iterations_cap = _parse_int_env_with_default(
+        "AGENT_BUILDER_MAX_ITERATIONS_CAP", DEFAULT_MAX_ITERATIONS_CAP
+    )
+    max_timeout_cap = _parse_float_env_with_default(
+        "AGENT_BUILDER_MAX_TIMEOUT_CAP", DEFAULT_MAX_TIMEOUT_CAP
+    )
+    max_tokens_cap = _parse_int_env_with_default(
+        "AGENT_BUILDER_MAX_TOKENS_CAP", DEFAULT_MAX_TOKENS_CAP
+    )
+    max_system_prompt_chars = _parse_int_env_with_default(
+        "AGENT_BUILDER_MAX_SYSTEM_PROMPT_CHARS", DEFAULT_MAX_SYSTEM_PROMPT_CHARS
+    )
+    require_https_for_byok = _parse_bool_env(
+        "AGENT_BUILDER_REQUIRE_HTTPS_FOR_BYOK", default=False
+    )
 
     lock_manager = _SessionLockManager()
 
@@ -310,6 +617,9 @@ def create_app(
                 tools=cfg.tools,
                 provider=cfg.llm.provider,
                 model=cfg.llm.model,
+                temperature=cfg.llm.temperature,
+                max_tokens=cfg.llm.max_tokens,
+                execution=cfg.execution,
             )
             for cfg in app.state.configs.values()
         ]
@@ -338,6 +648,16 @@ def create_app(
             for s in specs
         ]
 
+    @api_router.get("/providers", response_model=list[ProviderSummary], tags=["Providers"])
+    async def list_providers() -> list[ProviderSummary]:
+        """List supported LLM providers and whether each requires an API key."""
+        return [
+            ProviderSummary(name="openai", requires_api_key=True, env_var="OPENAI_API_KEY"),
+            ProviderSummary(name="anthropic", requires_api_key=True, env_var="ANTHROPIC_API_KEY"),
+            ProviderSummary(name="gemini", requires_api_key=True, env_var="GEMINI_API_KEY"),
+            ProviderSummary(name="fake", requires_api_key=False, env_var=None),
+        ]
+
     # 6. Session Management Endpoints
     @api_router.post(
         "/sessions",
@@ -362,7 +682,7 @@ def create_app(
             )
         except (SessionValidationError, SessionLimitError) as exc:
             raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                status_code=422,
                 detail=str(exc),
             ) from exc
 
@@ -414,7 +734,7 @@ def create_app(
             session = await store.get_session(session_id)
         except SessionValidationError as exc:
             raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                status_code=422,
                 detail=str(exc),
             ) from exc
         except SessionNotFoundError as exc:
@@ -446,7 +766,7 @@ def create_app(
             await store.delete_session(session_id)
         except SessionValidationError as exc:
             raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                status_code=422,
                 detail=str(exc),
             ) from exc
         except SessionNotFoundError as exc:
@@ -462,6 +782,13 @@ def create_app(
         request: RunRequest,
         raw_request: Request,
         store: Annotated[SessionStore | None, Depends(get_optional_session_store)],
+        x_llm_api_key: Annotated[
+            str | None,
+            Header(
+                alias="X-LLM-API-Key",
+                description="Optional per-request LLM provider API key (never logged or persisted).",
+            ),
+        ] = None,
     ) -> RunResponse:
         """Run an agent synchronously and collect the full event trace."""
         if name not in app.state.configs:
@@ -470,23 +797,51 @@ def create_app(
                 detail=f"Agent '{name}' not found",
             )
 
-        config = app.state.configs[name]
-        engine = build_engine_from_config(
+        _validate_byok_transport(raw_request, x_llm_api_key, require_https_for_byok)
+
+        config = _apply_overrides(
+            app.state.configs[name],
+            request.overrides,
+            app.state.registry,
+            allow_any_tool=allow_any_tool,
+            max_iterations_cap=max_iterations_cap,
+            max_timeout_cap=max_timeout_cap,
+            max_tokens_cap=max_tokens_cap,
+            max_system_prompt_chars=max_system_prompt_chars,
+        )
+        engine = _build_request_engine(
             config,
-            llm=app.state.llm_override,
+            llm_override=app.state.llm_override,
             registry=app.state.registry,
+            overrides=request.overrides,
+            llm_api_key=x_llm_api_key,
         )
 
         # Stateless mode when session_id is omitted
         if request.session_id is None:
-            final_answer, events = await engine.run(
+            final_answer, events, trace_data = await _execute_run(
+                engine,
+                agent_name=name,
                 prompt=request.prompt,
                 session_messages=request.session_messages,
+                include_trace=request.include_trace,
+                secret=x_llm_api_key,
             )
+            if any(e.type == "error" and _is_provider_auth_error(e.content) for e in events):
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="LLM provider authentication failed",
+                )
+            if x_llm_api_key:
+                final_answer = _sanitize_secret(final_answer, x_llm_api_key)
+                for ev in events:
+                    if ev.content:
+                        ev.content = _sanitize_secret(ev.content, x_llm_api_key)
             return RunResponse(
                 agent_name=name,
                 final_answer=final_answer,
                 events=events,
+                trace=trace_data,
             )
 
         active_store = store if store is not None else get_session_store(raw_request)
@@ -496,7 +851,7 @@ def create_app(
             validated_id = validate_session_id(request.session_id)
         except SessionValidationError as exc:
             raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                status_code=422,
                 detail=str(exc),
             ) from exc
 
@@ -527,10 +882,25 @@ def create_app(
             if request.session_messages:
                 history_llm.extend(request.session_messages)
 
-            final_answer, events = await engine.run(
+            final_answer, events, trace_data = await _execute_run(
+                engine,
+                agent_name=name,
                 prompt=request.prompt,
                 session_messages=history_llm,
+                include_trace=request.include_trace,
+                secret=x_llm_api_key,
             )
+
+            if any(e.type == "error" and _is_provider_auth_error(e.content) for e in events):
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="LLM provider authentication failed",
+                )
+            if x_llm_api_key:
+                final_answer = _sanitize_secret(final_answer, x_llm_api_key)
+                for ev in events:
+                    if ev.content:
+                        ev.content = _sanitize_secret(ev.content, x_llm_api_key)
 
             has_final = any(e.type == "final" for e in events)
             has_error = any(e.type == "error" for e in events)
@@ -545,7 +915,7 @@ def create_app(
                     )
                 except SessionLimitError as exc:
                     raise HTTPException(
-                        status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                        status_code=422,
                         detail=str(exc),
                     ) from exc
 
@@ -554,6 +924,7 @@ def create_app(
                 final_answer=final_answer,
                 events=events,
                 session_id=validated_id,
+                trace=trace_data,
             )
 
     @api_router.post("/agents/{name}/stream", tags=["Execution"])
@@ -562,6 +933,13 @@ def create_app(
         request: RunRequest,
         raw_request: Request,
         store: Annotated[SessionStore | None, Depends(get_optional_session_store)],
+        x_llm_api_key: Annotated[
+            str | None,
+            Header(
+                alias="X-LLM-API-Key",
+                description="Optional per-request LLM provider API key (never logged or persisted).",
+            ),
+        ] = None,
     ) -> StreamingResponse:
         """Stream an agent's execution step-by-step using Server-Sent Events (SSE)."""
         if name not in app.state.configs:
@@ -570,22 +948,51 @@ def create_app(
                 detail=f"Agent '{name}' not found",
             )
 
-        config = app.state.configs[name]
-        engine = build_engine_from_config(
+        _validate_byok_transport(raw_request, x_llm_api_key, require_https_for_byok)
+
+        config = _apply_overrides(
+            app.state.configs[name],
+            request.overrides,
+            app.state.registry,
+            allow_any_tool=allow_any_tool,
+            max_iterations_cap=max_iterations_cap,
+            max_timeout_cap=max_timeout_cap,
+            max_tokens_cap=max_tokens_cap,
+            max_system_prompt_chars=max_system_prompt_chars,
+        )
+        engine = _build_request_engine(
             config,
-            llm=app.state.llm_override,
+            llm_override=app.state.llm_override,
             registry=app.state.registry,
+            overrides=request.overrides,
+            llm_api_key=x_llm_api_key,
         )
 
         # Stateless streaming mode
         if request.session_id is None:
             async def stateless_sse_generator() -> AsyncGenerator[str, None]:
-                async for event in engine.run_stream(
-                    prompt=request.prompt,
-                    session_messages=request.session_messages,
-                ):
-                    payload = event.model_dump(mode="json")
-                    yield f"event: {event.type}\ndata: {json.dumps(payload)}\n\n"
+                tracer = ExecutionTracer(agent=name) if request.include_trace else None
+                if tracer is not None:
+                    app.state._last_tracer = tracer
+                try:
+                    async for event in engine.run_stream(
+                        prompt=request.prompt,
+                        session_messages=request.session_messages,
+                    ):
+                        if x_llm_api_key and event.content:
+                            event.content = _sanitize_secret(event.content, x_llm_api_key)
+                        if tracer is not None:
+                            tracer.observe(event)
+                        payload = event.model_dump(mode="json")
+                        yield f"event: {event.type}\ndata: {json.dumps(payload)}\n\n"
+
+                    if tracer is not None:
+                        tracer.finalize()
+                        trace_payload = _sanitize_trace(tracer.to_dict(), x_llm_api_key)
+                        yield f"event: trace\ndata: {json.dumps(trace_payload)}\n\n"
+                finally:
+                    if tracer is not None:
+                        tracer.finalize()
 
             return StreamingResponse(
                 stateless_sse_generator(),
@@ -604,7 +1011,7 @@ def create_app(
             initial_session = await active_store.get_session(validated_id)
         except SessionValidationError as exc:
             raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                status_code=422,
                 detail=str(exc),
             ) from exc
         except SessionNotFoundError as exc:
@@ -636,30 +1043,46 @@ def create_app(
 
                 final_content: str | None = None
                 has_error = False
+                tracer = ExecutionTracer(agent=name) if request.include_trace else None
+                if tracer is not None:
+                    app.state._last_tracer = tracer
 
-                async for event in engine.run_stream(
-                    prompt=request.prompt,
-                    session_messages=history_llm,
-                ):
-                    if event.type == "error":
-                        has_error = True
-                    elif event.type == "final":
-                        final_content = event.content or ""
+                try:
+                    async for event in engine.run_stream(
+                        prompt=request.prompt,
+                        session_messages=history_llm,
+                    ):
+                        if x_llm_api_key and event.content:
+                            event.content = _sanitize_secret(event.content, x_llm_api_key)
+                        if tracer is not None:
+                            tracer.observe(event)
+                        if event.type == "error":
+                            has_error = True
+                        elif event.type == "final":
+                            final_content = event.content or ""
 
-                    payload = event.model_dump(mode="json")
-                    if event.type == "final":
-                        payload["session_id"] = validated_id
-                    yield f"event: {event.type}\ndata: {json.dumps(payload)}\n\n"
+                        payload = event.model_dump(mode="json")
+                        if event.type == "final":
+                            payload["session_id"] = validated_id
+                        yield f"event: {event.type}\ndata: {json.dumps(payload)}\n\n"
 
-                # Persist ONLY after the stream completes normally with a final event
-                if final_content is not None and not has_error:
-                    await active_store.append_messages(
-                        validated_id,
-                        [
-                            StoredMessage(role="user", content=request.prompt),
-                            StoredMessage(role="assistant", content=final_content),
-                        ],
-                    )
+                    # Persist ONLY after the stream completes normally with a final event
+                    if final_content is not None and not has_error:
+                        await active_store.append_messages(
+                            validated_id,
+                            [
+                                StoredMessage(role="user", content=request.prompt),
+                                StoredMessage(role="assistant", content=final_content),
+                            ],
+                        )
+
+                    if tracer is not None:
+                        tracer.finalize()
+                        trace_payload = _sanitize_trace(tracer.to_dict(), x_llm_api_key)
+                        yield f"event: trace\ndata: {json.dumps(trace_payload)}\n\n"
+                finally:
+                    if tracer is not None:
+                        tracer.finalize()
 
         return StreamingResponse(
             session_sse_generator(),

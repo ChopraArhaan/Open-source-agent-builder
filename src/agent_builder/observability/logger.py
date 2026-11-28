@@ -14,7 +14,9 @@ logging.getLogger(LOGGER_NAME).addHandler(logging.NullHandler())
 
 SENSITIVE_KEYWORDS = {
     "api_key",
+    "api-key",
     "apikey",
+    "x-llm-api-key",
     "token",
     "password",
     "secret",

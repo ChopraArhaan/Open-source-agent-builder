@@ -264,6 +264,7 @@ The server exposes the following endpoints:
 | `GET` | `/agents` | List all discovered agents | None | `list[AgentSummary]` |
 | `GET` | `/agents/{name}` | Get declarative agent YAML config | None | `AgentConfig` (or 404) |
 | `GET` | `/tools` | List registered tools and schemas | None | `list[ToolSummary]` |
+| `GET` | `/providers` | List supported LLM providers | None | `list[ProviderSummary]` |
 | `POST` | `/agents/{name}/run` | Run agent synchronously | `RunRequest` | `RunResponse` |
 | `POST` | `/agents/{name}/stream` | Stream agent execution via SSE | `RunRequest` | `text/event-stream` |
 
@@ -324,6 +325,68 @@ The server exposes the following endpoints:
   ]
 }
 ```
+
+---
+
+## 🎮 Playground Backend Features
+
+The API includes additive features designed for interactive web playgrounds:
+
+### 1. Per-Request Overrides (`overrides`)
+`/agents/{name}/run` and `/agents/{name}/stream` accept an optional `overrides` object (`temperature`, `max_tokens`, `max_iterations`, `timeout_seconds`, `max_repeats`, `system_prompt`, `provider`, `model`, `tools`) validated with `extra="forbid"`. By default, `tools` must be a subset of the agent's configured tools.
+
+```bash
+curl -s -X POST "http://localhost:8000/agents/math-tutor/run" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "prompt": "What is 9 * 9?",
+    "overrides": {
+      "temperature": 0.5,
+      "max_iterations": 4,
+      "tools": ["calculator"]
+    }
+  }'
+```
+
+### 2. Bring-Your-Own API Key (`X-LLM-API-Key`)
+Pass a per-request provider key via the `X-LLM-API-Key` header (never in the body, query string, or URL). The key is used only for that request and is never logged, traced, or persisted in sessions.
+
+```bash
+curl -s -X POST "http://localhost:8000/agents/math-tutor/run" \
+  -H "Content-Type: application/json" \
+  -H "X-LLM-API-Key: your-provider-key" \
+  -d '{"prompt": "What is 7 * 6?"}'
+```
+
+### 3. Opt-In Execution Trace (`include_trace`)
+Set `"include_trace": true` on `/run` or `/stream` to receive the `ExecutionTracer` summary (in `RunResponse.trace`, or as a final `event: trace` SSE chunk). `ExecutionTracer` has no dedicated `system_prompt` field (though provider output in a step's `thought` could repeat prompt content if echoed by the model), and API keys are never included.
+
+```bash
+curl -N -s -X POST "http://localhost:8000/agents/math-tutor/stream" \
+  -H "Content-Type: application/json" \
+  -d '{"prompt": "What is 12 * 8?", "include_trace": true}'
+```
+
+### 4. UI Metadata Routes
+```bash
+curl -s "http://localhost:8000/agents"
+curl -s "http://localhost:8000/tools"
+curl -s "http://localhost:8000/providers"
+```
+
+### Configuration & Security Notes
+| Environment Variable | Default | Description |
+|---|---|---|
+| `CORS_ORIGINS` | `http://localhost:3000,http://localhost:5173,http://127.0.0.1:3000,http://127.0.0.1:5173` | Allowed CORS origins (never pairs `*` with credentials) |
+| `AGENT_BUILDER_ALLOW_ANY_TOOL` | `false` | Allow `overrides.tools` to select any registry tool |
+| `AGENT_BUILDER_MAX_ITERATIONS_CAP` | `50` | Server-side cap on `overrides.max_iterations` |
+| `AGENT_BUILDER_MAX_TIMEOUT_CAP` | `300.0` | Server-side cap on `overrides.timeout_seconds` |
+| `AGENT_BUILDER_MAX_TOKENS_CAP` | `32768` | Server-side cap on `overrides.max_tokens` |
+| `AGENT_BUILDER_MAX_SYSTEM_PROMPT_CHARS` | `16000` | Server-side cap on `overrides.system_prompt` length |
+| `AGENT_BUILDER_REQUIRE_HTTPS_FOR_BYOK` | `false` | Refuse `X-LLM-API-Key` over non-HTTPS (except localhost) |
+
+- **TLS & Proxies**: When `AGENT_BUILDER_REQUIRE_HTTPS_FOR_BYOK=true` behind a TLS-terminating reverse proxy, configure `uvicorn --proxy-headers` (and `X-Forwarded-Proto`) so the server sees the external `https` scheme.
+- **API Authentication**: API authentication (`AGENT_BUILDER_API_KEY`) is **disabled by default**; enable it when exposing the server beyond localhost.
 
 ---
 

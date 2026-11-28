@@ -40,6 +40,9 @@ class OpenAIProvider(BaseLLMProvider):
     def provider_name(self) -> str:
         return "openai"
 
+    def __repr__(self) -> str:
+        return f"OpenAIProvider(model={self.model!r}, base_url={self.base_url!r})"
+
     def _format_messages(self, messages: list[LLMMessage]) -> list[dict[str, Any]]:
         """Serialize standardized LLMMessage models to OpenAI wire format."""
         formatted: list[dict[str, Any]] = []
