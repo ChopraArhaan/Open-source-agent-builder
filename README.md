@@ -647,7 +647,31 @@ with httpx.Client(base_url="http://localhost:8000") as client:
 - [x] Observability, execution tracing & structured logging (Phase 6)
 - [x] Multi-provider expansions (Anthropic, Gemini native SDKs)
 - [x] Persistent agent memory & conversation session store
-- [ ] Interactive Web UI / Playground
+- [x] Interactive Web UI / Playground
+
+---
+
+## 🖥️ Playground
+
+The repository includes an interactive Web Playground in [`web/`](web/README.md) for testing agents, overriding model and execution parameters per run, managing sessions, and inspecting execution traces.
+
+### Quick Start (Offline Smoke Mode)
+
+```bash
+# Terminal 1: start the offline smoke backend (no LLM API keys needed)
+python scripts/smoke_server.py --port 8000
+
+# Terminal 2: start the playground UI
+cd web
+npm install
+npm run dev
+```
+
+Open `http://localhost:5173` in your browser. See [`web/README.md`](web/README.md) for connecting to a live backend, BYO API key headers (`X-LLM-API-Key` / `X-API-Key`), and test scripts.
+
+![Open Source Agent Builder Playground — Dark Theme](docs/images/playground-dark.png)
+
+![Open Source Agent Builder Playground — Light Theme](docs/images/playground-light.png)
 
 ---
 
