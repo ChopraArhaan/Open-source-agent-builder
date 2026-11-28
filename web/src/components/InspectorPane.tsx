@@ -151,7 +151,7 @@ export function InspectorPane() {
               </div>
               {s.thought && (
                 <p className="mt-1 line-clamp-2 text-[11px] text-[var(--text-secondary)]">
-                  {s.thought}
+                  {s.thought.replace(/\*\*|`/g, "")}
                 </p>
               )}
             </li>

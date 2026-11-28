@@ -226,9 +226,9 @@ export function ConversationPane({
       className="flex h-full min-w-0 flex-col bg-[var(--bg-canvas)]"
     >
       {/* Session Header Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-hairline)] bg-[var(--bg-surface)] px-4 py-2">
-        <div className="flex items-center gap-2">
-          <span className="text-[11px] font-medium text-[var(--text-secondary)]">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-hairline)] bg-[var(--bg-surface)] px-4 py-2 sm:flex-nowrap">
+        <div className="flex min-w-0 items-center gap-2">
+          <span className="shrink-0 text-[11px] font-medium text-[var(--text-secondary)]">
             Session
           </span>
           <Select
@@ -242,7 +242,7 @@ export function ConversationPane({
             }}
             disabled={isStreaming}
           >
-            <SelectTrigger className="h-7 w-48 font-mono-code text-[11px]" aria-label="Session selector">
+            <SelectTrigger className="h-7 w-44 font-mono-code text-[11px] xl:w-48" aria-label="Session selector">
               <SelectValue />
             </SelectTrigger>
             <SelectContent>

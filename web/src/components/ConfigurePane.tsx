@@ -289,8 +289,8 @@ export function ConfigurePane({
               className="font-mono-code text-[11px]"
               disabled={isStreaming}
             />
-            <span className="block font-mono-code text-[10px] text-[var(--text-muted)]">
-              def {activeAgentConfig.execution.max_iterations} / cap {caps.maxIterations}
+            <span className="block whitespace-nowrap font-mono-code text-[10px] text-[var(--text-muted)]">
+              def {activeAgentConfig.execution.max_iterations} · ≤{caps.maxIterations}
             </span>
             {fieldErrors.max_iterations && (
               <p className="text-[10px] text-[var(--status-error)]">{fieldErrors.max_iterations}</p>
@@ -317,8 +317,8 @@ export function ConfigurePane({
               className="font-mono-code text-[11px]"
               disabled={isStreaming}
             />
-            <span className="block font-mono-code text-[10px] text-[var(--text-muted)]">
-              def {activeAgentConfig.execution.timeout_seconds} / cap {caps.maxTimeoutSeconds}
+            <span className="block whitespace-nowrap font-mono-code text-[10px] text-[var(--text-muted)]">
+              def {activeAgentConfig.execution.timeout_seconds} · ≤{caps.maxTimeoutSeconds}
             </span>
             {fieldErrors.timeout_seconds && (
               <p className="text-[10px] text-[var(--status-error)]">{fieldErrors.timeout_seconds}</p>
@@ -345,8 +345,8 @@ export function ConfigurePane({
               className="font-mono-code text-[11px]"
               disabled={isStreaming}
             />
-            <span className="block font-mono-code text-[10px] text-[var(--text-muted)]">
-              def {activeAgentConfig.execution.max_repeats} / min 2
+            <span className="block whitespace-nowrap font-mono-code text-[10px] text-[var(--text-muted)]">
+              def {activeAgentConfig.execution.max_repeats} · ≥2
             </span>
             {fieldErrors.max_repeats && (
               <p className="text-[10px] text-[var(--status-error)]">{fieldErrors.max_repeats}</p>
